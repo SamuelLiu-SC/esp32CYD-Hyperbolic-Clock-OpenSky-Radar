@@ -39,9 +39,26 @@ enum : uint8_t {
   P_SEL=12, P_CITY=13, P_AIRPORT=14, P_PANEL=15
 };
 // Clock and radar palettes each have 16 RGB565 entries.
+// Vibrant stained-glass hyperbolic clock
+// RGB565 colours, indexed by the 4-bit sprite palette
+
 const uint16_t clockPalette[16] = {
-  0x0000,0x1082,0x0841,0x2124,0x39E7,0xE986,0x268B,0x34DF,
-  0xBDF7,0x1949,0x2A0D,0x07F0,0xFFE0,0xFD80,0x8DFF,0x1083
+  0x080F, // 0  Background: deep midnight blue
+  0x801F, // 1  Tile A: vivid purple
+  0x04FF, // 2  Tile B: electric cyan-blue
+  0x0000, // 3 Tile edges: BLACK
+  0xFFE0, // 4  Clock border: golden yellow
+  0xF800, // 5  Hour hand: bright red
+  0x07FF, // 6  Minute hand: cyan
+  0xF81F, // 7  Second hand: magenta
+  0xFFFF, // 8  Text: white
+  0x07E0, // 9  Green
+  0x001F, // 10 Blue
+  0xFBE0, // 11 Warm gold
+  0xFFE0, // 12 Yellow
+  0xFD20, // 13 Orange
+  0xAFE5, // 14 Mint green
+  0x780F  // 15 Dark purple
 };
 const uint16_t radarPalette[16] = {
   0x0864,0x1082,0x0841,0x2124,0x39E7,0xE986,0x268B,0x34DF,
@@ -78,14 +95,25 @@ Cpx reflectGeodesic(Cpx z,Cpx p1,Cpx p2){
   return invMobius(w.conj()*(u*u),p1);
 }
 const int PTS_PER_TILE=21;
-struct Tile {Cpx pts[PTS_PER_TILE];uint8_t parity;};
+struct Tile {
+  Cpx pts[PTS_PER_TILE];
+  uint8_t parity;
+  uint8_t level;
+};
 std::vector<Tile> tiles;
-void generate73Tiling(int maxTiles=40){
-  const int p=7,q=3;
+void generate73Tiling(int maxTiles=1000, int maxLevel=6){
+    const int p=7,q=3;
   float cd=(1.0f/tanf(PI/p))*(1.0f/tanf(PI/q));
   float r0=sqrtf((cd-1)/(cd+1));
-  struct Node {Cpx v[7];uint8_t parity;};
-  Node root;root.parity=0;
+struct Node {
+  Cpx v[7];
+  uint8_t parity;
+  uint8_t level;
+};
+
+Node root;
+root.parity = 0;
+root.level = 0;
   for(int i=0;i<p;i++){float a=2*PI*i/p;root.v[i]=Cpx(r0*cosf(a),r0*sinf(a));}
   tiles.clear();tiles.reserve(maxTiles);
   std::vector<uint32_t> visited;visited.reserve(maxTiles*2);
@@ -97,21 +125,38 @@ void generate73Tiling(int maxTiles=40){
   };
   std::queue<Node> bfs;bfs.push(root);visited.push_back(makeKey(root.v));
   while(!bfs.empty() && (int)tiles.size()<maxTiles){
-    Node cur=bfs.front();bfs.pop();Tile t;t.parity=cur.parity;
+Node cur = bfs.front();
+bfs.pop();
+
+Tile t;
+t.parity = cur.parity;
+t.level = cur.level;
     int idx=0;
     for(int i=0;i<p;i++){
       Cpx v1=cur.v[i],v2=cur.v[(i+1)%p],loc=mobius(v2,v1);
       for(int s=0;s<3;s++)t.pts[idx++]=invMobius(loc*(s/3.0f),v1);
     }
-    tiles.push_back(t);
-    for(int i=0;i<p;i++){
-      Cpx v1=cur.v[i],v2=cur.v[(i+1)%p];Node nxt;nxt.parity=1-cur.parity;
+tiles.push_back(t);
+
+// Stop expanding when the requested level is reached
+if (cur.level >= maxLevel) {
+  continue;
+}
+
+for(int i=0;i<p;i++){
+
+  Cpx v1 = cur.v[i];
+Cpx v2 = cur.v[(i+1)%p];
+
+Node nxt;
+nxt.parity = 1 - cur.parity;
+nxt.level = cur.level + 1;
       float meanR=0;
       for(int j=0;j<p;j++){
         Cpx rv=reflectGeodesic(cur.v[j],v1,v2);
         nxt.v[p-1-j]=rv;meanR+=rv.abs();
       }
-      if(meanR/p<0.94f){
+      if(meanR/p<0.995f){
         uint32_t k=makeKey(nxt.v);bool seen=false;
         for(uint32_t vk:visited)if(vk==k){seen=true;break;}
         if(!seen){visited.push_back(k);bfs.push(nxt);}
@@ -149,8 +194,10 @@ Flight sharedFlights[MAX_FLIGHTS];
 int sharedCount=0;
 char sharedStatus[48]="Waiting for OpenSky...";
 SemaphoreHandle_t flightMutex=nullptr;
-const uint32_t POLL_INTERVAL_MS=60000,STALE_MS=120000;
-bool radarMode=false;
+const uint32_t POLL_INTERVAL_MS=300000;
+const uint32_t STALE_MS=420000;
+const uint32_t RATE_LIMIT_BACKOFF_MS=1800000;
+volatile bool radarMode=false;
 char selectedIcao[8]="";
 uint32_t radarLastUpdateMs=0;
 
@@ -193,92 +240,393 @@ public:
   using Print::write;
 };
 
-void radarFetchTask(void *unused){
-  uint32_t lastPoll=0;bool first=true;
-  for(;;){
-    if(WiFi.status()==WL_CONNECTED && (first || millis()-lastPoll>=POLL_INTERVAL_MS)){
-      first=false;lastPoll=millis();
-      WiFiClientSecure client;client.setInsecure();client.setTimeout(20);
-      HTTPClient http;http.setTimeout(20000);http.setConnectTimeout(15000);http.setReuse(false);
-      const char* keys[]={"Content-Length","Transfer-Encoding","Content-Type"};
-      http.collectHeaders(keys,3);
-      const char* url="https://opensky-network.org/api/states/all?lamin=52.30&lamax=53.90&lomin=-2.55&lomax=0.25";
-      if(!http.begin(client,url)){
-        setRadarStatus("OpenSky connection failed");
-      }else{
-        http.addHeader("User-Agent","ESP32-CYD-FlightRadar/1.1");
-        int code=http.GET();
-        Serial.printf("OpenSky HTTP: %d | heap: %u | largest: %u\n",code,
-          ESP.getFreeHeap(),heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-        if(code==HTTP_CODE_OK){
-          HttpStringStream response(16384);
-          int result=http.writeToStream(&response);
-          // A successful transfer must contain the entire decoded body.
-          if(result<0 || response.overflow || response.data.isEmpty() ||
-             (size_t)result!=response.data.length()){
-            Serial.printf("Incomplete OpenSky response: transfer=%d bytes=%u overflow=%d\n",
-              result,(unsigned)response.data.length(),response.overflow);
-            setRadarStatus("OpenSky download error");
-          }else{
-            JsonDocument doc;
-            DeserializationError err=deserializeJson(doc,response.data);
-            if(err){Serial.printf("JSON error: %s\n",err.c_str());setRadarStatus("JSON parsing error");}
-            else{
-              JsonArray states=doc["states"].as<JsonArray>();
-              if(states.isNull()){
-                setRadarStatus("OpenSky invalid JSON");
-              }else{
-                static Flight incoming[MAX_FLIGHTS];int count=0;
-                for(JsonVariant v:states){
-                  if(count>=MAX_FLIGHTS)break;
-                  JsonArray s=v.as<JsonArray>();
-                  if(s.size()<15 || s[5].isNull() || s[6].isNull() || s[8].as<bool>())continue;
-                  float lat=s[6].as<float>(),lon=s[5].as<float>();
-                  if(!isfinite(lat)||!isfinite(lon)||lat<-90||lat>90||lon<-180||lon>180)continue;
-                  Flight &f=incoming[count];memset(&f,0,sizeof(f));
-                  const char* icao=s[0].as<const char*>();
-                  snprintf(f.icao,sizeof(f.icao),"%s",icao?icao:"");
-                  const char* call=s[1].as<const char*>();
-                  snprintf(f.callsign,sizeof(f.callsign),"%s",call&&*call?call:f.icao);
-                  int n=strlen(f.callsign);
-                  while(n>0 && f.callsign[n-1]==' ')f.callsign[--n]=0;
-                  const char* country=s[2].as<const char*>();
-                  snprintf(f.country,sizeof(f.country),"%s",country?country:"Unknown");
-                  const char* squawk=s[14].as<const char*>();
-                  snprintf(f.squawk,sizeof(f.squawk),"%s",squawk?squawk:"N/A");
-                  f.lon=lon;f.lat=lat;
-                  f.altFt=s[7].isNull()?0:(int)(s[7].as<float>()*3.28084f);
-                  f.velocity=s[9].isNull()?0:s[9].as<float>();
-                  if(!isfinite(f.velocity)||f.velocity<0)f.velocity=0;
-                  f.speedKts=(int)(f.velocity*1.94384f);
-                  f.heading=s[10].isNull()?0:s[10].as<float>();
-                  if(!isfinite(f.heading))f.heading=0;
-                  f.verticalFpm=s[11].isNull()?0:(int)(s[11].as<float>()*196.85f);
-                  f.updatedMs=millis();count++;
-                }
-                if(xSemaphoreTake(flightMutex,pdMS_TO_TICKS(200))==pdTRUE){
-                  memcpy(sharedFlights,incoming,count*sizeof(Flight));
-                  sharedCount=count;radarLastUpdateMs=millis();
-                  snprintf(sharedStatus,sizeof(sharedStatus),"LIVE %d planes",count);
-                  xSemaphoreGive(flightMutex);
-                }
-                Serial.printf("States: %u | airborne: %d\n",(unsigned)states.size(),count);
+void radarFetchTask(void *unused) {
+
+  uint32_t nextAllowedPoll = 0;
+  uint32_t rateLimitUntil = 0;
+
+  bool wasRadarMode = false;
+
+  for (;;) {
+
+    // --------------------------------------------
+    // CLOCK MODE: No OpenSky requests
+    // --------------------------------------------
+    if (!radarMode) {
+
+      wasRadarMode = false;
+
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+
+    // --------------------------------------------
+    // RADAR ACTIVATED
+    // --------------------------------------------
+    if (!wasRadarMode) {
+
+      wasRadarMode = true;
+
+      // Immediate request when entering radar
+      nextAllowedPoll = millis();
+
+      Serial.println("Radar activated");
+    }
+
+    // --------------------------------------------
+    // WIFI CHECK
+    // --------------------------------------------
+    if (WiFi.status() != WL_CONNECTED) {
+
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    // --------------------------------------------
+    // POLLING AND RATE-LIMIT CHECK
+    // --------------------------------------------
+    uint32_t now = millis();
+
+    if ((int32_t)(now - nextAllowedPoll) < 0 ||
+        (int32_t)(now - rateLimitUntil) < 0) {
+
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+
+    // --------------------------------------------
+    // Schedule next normal request
+    // --------------------------------------------
+    nextAllowedPoll = now + POLL_INTERVAL_MS;
+
+    // --------------------------------------------
+    // Prepare HTTPS connection
+    // --------------------------------------------
+    // --------------------------------------------------
+    // Prepare HTTPS connection
+    // --------------------------------------------------
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(20);
+
+    HTTPClient http;
+    http.setTimeout(20000);
+    http.setConnectTimeout(15000);
+    http.setReuse(false);
+
+    const char* keys[] = {
+      "Content-Length",
+      "Transfer-Encoding",
+      "Content-Type"
+    };
+
+    http.collectHeaders(keys, 3);
+
+    const char* url =
+      "https://opensky-network.org/api/states/all"
+      "?lamin=52.30&lamax=53.90"
+      "&lomin=-2.55&lomax=0.25";
+
+    if (!http.begin(client, url)) {
+
+      setRadarStatus("OpenSky connection failed");
+
+    } else {
+
+      http.addHeader(
+        "User-Agent",
+        "ESP32-CYD-FlightRadar/1.1"
+      );
+
+      // Do not start a request if clock mode
+      // was activated during connection setup.
+      if (!radarMode) {
+
+        http.end();
+        continue;
+      }
+
+      Serial.println("Requesting OpenSky aircraft data...");
+
+int code = http.GET();
+
+// Always record rate limiting, even if the screen changed
+if (code == 429) {
+
+  rateLimitUntil = millis() + RATE_LIMIT_BACKOFF_MS;
+
+  setRadarStatus("OpenSky 429 - waiting 30 min");
+
+  Serial.println("OpenSky HTTP 429: 30-minute backoff");
+}
+
+// Stop processing if clock mode is active
+if (!radarMode) {
+
+  http.end();
+  continue;
+}
+
+
+      Serial.printf(
+        "OpenSky HTTP: %d | heap: %u | largest: %u\n",
+        code,
+        ESP.getFreeHeap(),
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)
+      );
+
+      // --------------------------------------------------
+      // HTTP 200: Successful response
+      // --------------------------------------------------
+      if (code == HTTP_CODE_OK) {
+
+        HttpStringStream response(16384);
+
+int result = http.writeToStream(&response);
+
+// Stop processing if user returned to clock
+if (!radarMode) {
+  http.end();
+  continue;
+}
+        if (result < 0 ||
+            response.overflow ||
+            response.data.isEmpty() ||
+            (size_t)result != response.data.length()) {
+
+          Serial.printf(
+            "Incomplete OpenSky response: transfer=%d bytes=%u overflow=%d\n",
+            result,
+            (unsigned)response.data.length(),
+            response.overflow
+          );
+
+          setRadarStatus("OpenSky download error");
+
+        } else {
+
+          JsonDocument doc;
+
+          DeserializationError err =
+            deserializeJson(doc, response.data);
+
+          if (err) {
+
+            Serial.printf(
+              "JSON error: %s\n",
+              err.c_str()
+            );
+
+            setRadarStatus("JSON parsing error");
+
+          } else {
+
+            JsonArray states =
+              doc["states"].as<JsonArray>();
+
+            if (states.isNull()) {
+
+              setRadarStatus("OpenSky invalid JSON");
+
+            } else {
+
+              static Flight incoming[MAX_FLIGHTS];
+              int count = 0;
+
+              for (JsonVariant v : states) {
+
+                if (count >= MAX_FLIGHTS)
+                  break;
+
+                JsonArray s = v.as<JsonArray>();
+
+                if (s.size() < 15 ||
+                    s[5].isNull() ||
+                    s[6].isNull() ||
+                    s[8].as<bool>())
+                  continue;
+
+                float lat = s[6].as<float>();
+                float lon = s[5].as<float>();
+
+                if (!isfinite(lat) ||
+                    !isfinite(lon) ||
+                    lat < -90 ||
+                    lat > 90 ||
+                    lon < -180 ||
+                    lon > 180)
+                  continue;
+
+                Flight &f = incoming[count];
+
+                memset(&f, 0, sizeof(f));
+
+                const char* icao =
+                  s[0].as<const char*>();
+
+                snprintf(
+                  f.icao,
+                  sizeof(f.icao),
+                  "%s",
+                  icao ? icao : ""
+                );
+
+                const char* call =
+                  s[1].as<const char*>();
+
+                snprintf(
+                  f.callsign,
+                  sizeof(f.callsign),
+                  "%s",
+                  call && *call ? call : f.icao
+                );
+
+                int n = strlen(f.callsign);
+
+                while (n > 0 &&
+                       f.callsign[n - 1] == ' ')
+                  f.callsign[--n] = 0;
+
+                const char* country =
+                  s[2].as<const char*>();
+
+                snprintf(
+                  f.country,
+                  sizeof(f.country),
+                  "%s",
+                  country ? country : "Unknown"
+                );
+
+                const char* squawk =
+                  s[14].as<const char*>();
+
+                snprintf(
+                  f.squawk,
+                  sizeof(f.squawk),
+                  "%s",
+                  squawk ? squawk : "N/A"
+                );
+
+                f.lon = lon;
+                f.lat = lat;
+
+                f.altFt = s[7].isNull()
+                  ? 0
+                  : (int)(s[7].as<float>() * 3.28084f);
+
+                f.velocity = s[9].isNull()
+                  ? 0
+                  : s[9].as<float>();
+
+                if (!isfinite(f.velocity) ||
+                    f.velocity < 0)
+                  f.velocity = 0;
+
+                f.speedKts =
+                  (int)(f.velocity * 1.94384f);
+
+                f.heading = s[10].isNull()
+                  ? 0
+                  : s[10].as<float>();
+
+                if (!isfinite(f.heading))
+                  f.heading = 0;
+
+                f.verticalFpm = s[11].isNull()
+                  ? 0
+                  : (int)(s[11].as<float>() * 196.85f);
+
+                f.updatedMs = millis();
+
+                count++;
               }
+
+              // Only publish data while radar is active.
+              if (radarMode &&
+                  xSemaphoreTake(
+                    flightMutex,
+                    pdMS_TO_TICKS(200)
+                  ) == pdTRUE) {
+
+                memcpy(
+                  sharedFlights,
+                  incoming,
+                  count * sizeof(Flight)
+                );
+
+                sharedCount = count;
+                radarLastUpdateMs = millis();
+
+                snprintf(
+                  sharedStatus,
+                  sizeof(sharedStatus),
+                  "LIVE %d planes",
+                  count
+                );
+
+                xSemaphoreGive(flightMutex);
+              }
+
+              Serial.printf(
+                "States: %u | airborne: %d\n",
+                (unsigned)states.size(),
+                count
+              );
             }
           }
-        }else if(code==429)setRadarStatus("OpenSky rate limit (429)");
-        else if(code==401)setRadarStatus("OpenSky authentication needed");
-        else{
-          char msg[48];snprintf(msg,sizeof(msg),"OpenSky HTTP %d",code);
-          setRadarStatus(msg);
-          if(code<0)Serial.printf("HTTP error: %s\n",http.errorToString(code).c_str());
         }
-        http.end();
+
+      // --------------------------------------------------
+      // HTTP 429: Rate limit
+      // --------------------------------------------------
+} else if (code == 429) {
+
+  // setRadarStatus("OpenSky 429 - waiting 30 min");
+
+  // // Preserve rate-limit backoff across screen changes
+  // rateLimitUntil = millis() + RATE_LIMIT_BACKOFF_MS;
+
+  // Serial.println("OpenSky rate limit reached.");
+  // Serial.println("Pausing requests for 30 minutes.");
+}
+      else if (code == 401) {
+
+        setRadarStatus(
+          "OpenSky authentication needed"
+        );
+
+      // --------------------------------------------------
+      // Other HTTP errors
+      // --------------------------------------------------
+      } else {
+
+        char msg[48];
+
+        snprintf(
+          msg,
+          sizeof(msg),
+          "OpenSky HTTP %d",
+          code
+        );
+
+        setRadarStatus(msg);
+
+        if (code < 0) {
+
+          Serial.printf(
+            "HTTP error: %s\n",
+            http.errorToString(code).c_str()
+          );
+        }
       }
+
+      http.end();
     }
-    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    vTaskDelay(pdMS_TO_TICKS(250));
   }
 }
+
 
 void drawRadar(const Flight *flights,int count,const char* status,bool stale){
   selectPalette(true);
@@ -353,39 +701,205 @@ void drawClock(){
   }else a=manualShift;
   spr.fillSprite(P_BG);spr.fillCircle(CX,CY,(int)RADIUS,P_BG);
   int sx[PTS_PER_TILE],sy[PTS_PER_TILE];
-  for(const Tile &tile:tiles){
+// int tileIndex = 0;
+
+for(const Tile &tile:tiles){
     for(int i=0;i<PTS_PER_TILE;i++){
       Cpx zw=invMobius(tile.pts[i],a);
       sx[i]=(int)(CX+zw.r*RADIUS);sy[i]=(int)(CY+zw.i*RADIUS);
     }
-    uint8_t fill=tile.parity==0?P_TILE_A:P_TILE_B;
-    for(int i=1;i<PTS_PER_TILE-1;i++)spr.fillTriangle(sx[0],sy[0],sx[i],sy[i],sx[i+1],sy[i+1],fill);
-    for(int i=0;i<PTS_PER_TILE;i++)spr.drawLine(sx[i],sy[i],sx[(i+1)%PTS_PER_TILE],sy[(i+1)%PTS_PER_TILE],P_EDGE);
+// Colourful stained-glass pattern
+const uint8_t tileColours[] = {
+  P_TILE_A,  // Purple
+  P_TILE_B,  // Cyan-blue
+  P_GRID,    // Green
+  P_RING,    // Blue
+  P_PLANE,   // Gold
+  P_SEL,     // Yellow
+  P_CITY,    // Orange
+  P_AIRPORT  // Mint
+};
+
+uint8_t fill = tileColours[
+  tile.level % 8
+];
+
+// tileIndex++;
+for(int i=1;i<PTS_PER_TILE-1;i++){
+  spr.fillTriangle(
+    sx[0],sy[0],
+    sx[i],sy[i],
+    sx[i+1],sy[i+1],
+    fill
+  );
+}    for(int i=0;i<PTS_PER_TILE;i++)spr.drawLine(sx[i],sy[i],sx[(i+1)%PTS_PER_TILE],sy[(i+1)%PTS_PER_TILE],P_EDGE);
   }
-  spr.drawCircle(CX,CY,(int)RADIUS,P_BORDER);
+// Mask everything outside the circular clock
+
+// Mask everything outside the circular clock
+for (int y = 0; y < SCREEN_H; y++) {
+
+  float dy = y - CY;
+
+  if (fabsf(dy) >= RADIUS) {
+    spr.drawFastHLine(0, y, SCREEN_W, P_BG);
+    continue;
+  }
+
+  int dx = (int)sqrtf(
+    RADIUS * RADIUS - dy * dy
+  );
+
+  int left = CX - dx;
+  int right = CX + dx;
+
+  if (left > 0) {
+    spr.drawFastHLine(
+      0, y, left, P_BG
+    );
+  }
+
+  if (right < SCREEN_W - 1) {
+    spr.drawFastHLine(
+      right + 1,
+      y,
+      SCREEN_W - right - 1,
+      P_BG
+    );
+  }
+}
+
+spr.drawCircle(CX,CY,(int)RADIUS,P_BORDER);
   spr.drawCircle(CX,CY,(int)RADIUS+1,P_BORDER);
-  spr.setTextDatum(MC_DATUM);spr.setTextColor(P_TEXT);
-  for(int h=1;h<=12;h++){
-    float ang=h/12.0f*2*PI-PI/2;
-    Cpx zw=invMobius(Cpx(.70f*cosf(ang),.70f*sinf(ang)),a);
-    spr.drawNumber(h,(int)(CX+zw.r*RADIUS),(int)(CY+zw.i*RADIUS),1-zw.abs2()>.65f?4:2);
-  }
+// Large, high-contrast clock numbers
+spr.setTextDatum(MC_DATUM);
+
+for (int h = 1; h <= 12; h++) {
+
+  float ang = h / 12.0f * 2 * PI - PI / 2;
+
+  Cpx zw = invMobius(
+    Cpx(.70f * cosf(ang), .70f * sinf(ang)), a
+  );
+
+  int x = (int)(CX + zw.r * RADIUS);
+  int y = (int)(CY + zw.i * RADIUS);
+
+  // Dark circular background
+  spr.fillCircle(x, y, 13, P_BG);
+
+  // Gold outline
+  spr.drawCircle(x, y, 13, P_BORDER);
+
+  // White numbers
+  spr.setTextColor(P_TEXT);
+  spr.drawNumber(h, x, y, 2);
+}
   float ha=hour/12*2*PI-PI/2,ma=minute/60*2*PI-PI/2,sa=sec/60*2*PI-PI/2;
   Cpx origin;
-  drawThickGeodesic(origin,Cpx(.50f*cosf(ha),.50f*sinf(ha)),a,P_HOUR,9);
-  drawThickGeodesic(origin,Cpx(.75f*cosf(ma),.75f*sinf(ma)),a,P_MIN,6);
-  drawThickGeodesic(origin,Cpx(.88f*cosf(sa),.88f*sinf(sa)),a,P_SEC,3);
+// Black outlines improve visibility over colourful tiles
+drawThickGeodesic(origin,
+  Cpx(.50f*cosf(ha),.50f*sinf(ha)),a,P_BG,15);
+
+drawThickGeodesic(origin,
+  Cpx(.75f*cosf(ma),.75f*sinf(ma)),a,P_BG,12);
+
+drawThickGeodesic(origin,
+  Cpx(.88f*cosf(sa),.88f*sinf(sa)),a,P_BG,8);
+
+// Bright clock hands
+drawThickGeodesic(origin,
+  Cpx(.50f*cosf(ha),.50f*sinf(ha)),a,P_HOUR,11);
+
+drawThickGeodesic(origin,
+  Cpx(.75f*cosf(ma),.75f*sinf(ma)),a,P_MIN,8);
+
+drawThickGeodesic(origin,
+  Cpx(.88f*cosf(sa),.88f*sinf(sa)),a,P_SEC,4);
   Cpx piv=invMobius(origin,a);
-  spr.fillCircle((int)(CX+piv.r*RADIUS),(int)(CY+piv.i*RADIUS),6,P_TEXT);
-  spr.setTextDatum(TL_DATUM);spr.setTextColor(P_TEXT);
-  spr.drawString(timeBuf,6,12,4);
-  spr.setTextColor(P_BORDER);spr.drawString(autoOrbit?"AUTO":"DRAG",6,52,2);
-  spr.drawString("Tap: orbit",6,72,1);spr.drawFastHLine(6,118,64,P_EDGE);
-  spr.drawString(BRIGHTNESS_LABELS[brightnessIdx],6,132,2);
-  spr.drawString("Tap: dim",6,152,1);
-  spr.drawString("Hold: radar",6,222,1);
-  spr.pushSprite(0,0);
+int pivotX = (int)(CX + piv.r * RADIUS);
+int pivotY = (int)(CY + piv.i * RADIUS);
+
+// Dark outer ring
+spr.fillCircle(pivotX, pivotY, 9, P_BG);
+
+// Bright gold centre
+spr.fillCircle(pivotX, pivotY, 6, P_BORDER);
+
+// White centre point
+spr.fillCircle(pivotX, pivotY, 2, P_TEXT);
+  // ============================================
+  // LEFT CONTROL PANEL
+  // ============================================
+
+  spr.setTextDatum(TL_DATUM);
+
+  // Digital time
+  spr.setTextColor(P_TEXT);
+  spr.drawString(timeBuf, 6, 12, 4);
+
+  // Orbit mode
+  spr.setTextColor(P_BORDER);
+  spr.drawString(
+    autoOrbit ? "AUTO" : "DRAG",
+    6, 52, 2
+  );
+
+  spr.drawString("Tap: orbit", 6, 72, 1);
+
+  // Divider
+  spr.drawFastHLine(6, 118, 64, P_CITY);
+
+  // Brightness control
+  spr.drawString(
+    BRIGHTNESS_LABELS[brightnessIdx],
+    6, 132, 2
+  );
+  spr.drawString("Tap: dim", 6, 152, 1);
+
+  // ============================================
+  // RADAR SWITCHING INSTRUCTION
+  // ============================================
+
+  spr.setTextColor(P_BORDER);
+
+  spr.drawString(
+    "Hold here: radar",
+    6, 190, 1
+  );
+
+  // ============================================
+  // IP ADDRESS - SINGLE LINE AT BOTTOM
+  // ============================================
+
+  spr.setTextDatum(TL_DATUM);
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    spr.setTextColor(P_AIRPORT);
+
+    spr.drawString(
+      WiFi.localIP().toString(),
+      6, 222, 1
+    );
+
+  } else {
+
+    spr.setTextColor(P_SEC);
+
+    spr.drawString(
+      "WiFi offline",
+      6, 222, 1
+    );
+  }
+
+  // Display completed frame
+  spr.pushSprite(0, 0);
 }
+
+// Touch control variables
+bool wasDragging = false;
+
 
 bool wasTouched=false,longHandled=false;
 uint32_t touchStart=0;
@@ -415,18 +929,97 @@ void shortTap(int x,int y){
     if(z.abs()>.90f)z=z*(.90f/z.abs());manualShift=z;
   }
 }
-void handleTouch(){
-  bool touching=ts.touched();
-  if(touching){
-    TS_Point p=ts.getPoint();
-    int x=constrain(map(p.x,200,3800,0,SCREEN_W),0,SCREEN_W-1);
-    int y=constrain(map(p.y,240,3800,0,SCREEN_H),0,SCREEN_H-1);
-    if(!wasTouched){touchStart=millis();touchX=x;touchY=y;longHandled=false;}
-    if(!longHandled && millis()-touchStart>=LONG_PRESS_MS){
-      radarMode=!radarMode;selectedIcao[0]=0;longHandled=true;
+
+
+void handleTouch() {
+
+  bool touching = ts.touched();
+
+  if (touching) {
+
+    TS_Point p = ts.getPoint();
+
+    int x = constrain(
+      map(p.x, 200, 3800, 0, SCREEN_W),
+      0, SCREEN_W - 1
+    );
+
+    int y = constrain(
+      map(p.y, 240, 3800, 0, SCREEN_H),
+      0, SCREEN_H - 1
+    );
+
+    // New touch
+    if (!wasTouched) {
+
+      touchStart = millis();
+      touchX = x;
+      touchY = y;
+
+      wasDragging = false;
+      longHandled = false;
     }
-  }else if(wasTouched && !longHandled && millis()-touchStart>35)shortTap(touchX,touchY);
-  wasTouched=touching;
+
+    bool inSwitchZone =
+      (touchX < 80 && touchY > 190);
+
+    // Long press switches clock/radar
+    if (!longHandled &&
+        inSwitchZone &&
+        millis() - touchStart >= LONG_PRESS_MS) {
+
+      radarMode = !radarMode;
+      selectedIcao[0] = 0;
+
+      longHandled = true;
+
+      Serial.println(
+        radarMode ? "Radar mode" : "Clock mode"
+      );
+    }
+
+    // Detect actual dragging
+    int dx = x - touchX;
+    int dy = y - touchY;
+
+    if (dx * dx + dy * dy > 64) {
+      wasDragging = true;
+    }
+
+    // Live dragging of hyperbolic clock
+    if (!radarMode &&
+        !inSwitchZone &&
+        !longHandled &&
+        x >= 80 &&
+        wasDragging) {
+
+      autoOrbit = false;
+
+      Cpx z(
+        (x - CX) / RADIUS,
+        (y - CY) / RADIUS
+      );
+
+      // Keep transformation inside unit disk
+      if (z.abs() > 0.90f) {
+        z = z * (0.90f / z.abs());
+      }
+
+      manualShift = z;
+    }
+
+  } else if (wasTouched) {
+
+    // Process short taps only
+    if (!longHandled &&
+        !wasDragging &&
+        millis() - touchStart > 35) {
+
+      shortTap(touchX, touchY);
+    }
+  }
+
+  wasTouched = touching;
 }
 
 void connectWiFiAndSyncTime(){
@@ -440,30 +1033,207 @@ void connectWiFiAndSyncTime(){
     if(getLocalTime(&ti,10000)){ntpSynced=true;Serial.println("NTP synced");}
   }else Serial.println("WiFi unavailable; clock uses uptime");
 }
-void setup(){
+
+
+void setup() {
+
+  // ============================================
+  // 1. SERIAL INITIALISATION
+  // ============================================
+
   Serial.begin(115200);
-  tft.init();tft.invertDisplay(true);tft.setRotation(1);tft.fillScreen(TFT_BLACK);
-  ledcAttach(TFT_BL_PIN,5000,8);
-  ledcWrite(TFT_BL_PIN,BRIGHTNESS_LEVELS[brightnessIdx]);
-  touchSPI.begin(XPT2046_CLK,XPT2046_MISO,XPT2046_MOSI,XPT2046_CS);
-  ts.begin(touchSPI);ts.setRotation(1);
-  tft.setTextColor(0xBDF7);tft.drawString("Building {7,3} tiling...",12,100,2);
-  generate73Tiling(40);
-  connectWiFiAndSyncTime();
+  delay(500);
+
+  Serial.println();
+  Serial.println("ESP32 Hyperbolic Clock + Radar");
+
+  // ============================================
+  // 2. TFT DISPLAY INITIALISATION
+  // ============================================
+
+  tft.init();
+  tft.invertDisplay(true);
+  tft.setRotation(1);
+  tft.fillScreen(TFT_BLACK);
+
+  // ============================================
+  // 3. BACKLIGHT INITIALISATION
+  // ============================================
+
+  ledcAttach(TFT_BL_PIN, 5000, 8);
+
+  ledcWrite(
+    TFT_BL_PIN,
+    BRIGHTNESS_LEVELS[brightnessIdx]
+  );
+
+  // ============================================
+  // 4. TOUCHSCREEN INITIALISATION
+  // ============================================
+
+  touchSPI.begin(
+    XPT2046_CLK,
+    XPT2046_MISO,
+    XPT2046_MOSI,
+    XPT2046_CS
+  );
+
+  ts.begin(touchSPI);
+  ts.setRotation(1);
+
+  // ============================================
+  // 5. ALLOCATE DISPLAY SPRITE FIRST
+  // ============================================
+
+  Serial.printf(
+    "Before sprite: free=%u largest=%u\n",
+    ESP.getFreeHeap(),
+    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)
+  );
+
   spr.setColorDepth(4);
-  if(!spr.createSprite(SCREEN_W,SCREEN_H)){
-    Serial.println("Sprite allocation failed");while(true)delay(1000);
+
+  if (!spr.createSprite(SCREEN_W, SCREEN_H)) {
+
+    Serial.println("ERROR: Sprite allocation failed");
+
+    tft.setTextColor(TFT_RED);
+    tft.drawString(
+      "SPRITE MEMORY ERROR",
+      20, 100, 2
+    );
+
+    while (true) {
+      delay(1000);
+    }
   }
-  spr.createPalette(clockPalette,16);
-  paletteRadar=false;
-  Serial.printf("After sprite: free=%u largest=%u\n",ESP.getFreeHeap(),
-    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-  flightMutex=xSemaphoreCreateMutex();
-  if(flightMutex){
-    BaseType_t ok=xTaskCreatePinnedToCore(radarFetchTask,"OpenSky",10240,nullptr,1,nullptr,0);
-    if(ok!=pdPASS)Serial.println("OpenSky task creation failed");
-  }else Serial.println("Flight mutex creation failed");
+
+  spr.createPalette(clockPalette, 16);
+  paletteRadar = false;
+
+  Serial.printf(
+    "After sprite: free=%u largest=%u\n",
+    ESP.getFreeHeap(),
+    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)
+  );
+
+  // ============================================
+  // 6. GENERATE HYPERBOLIC TILES
+  // ============================================
+
+  tft.setTextColor(0xBDF7);
+  tft.drawString(
+    "Building {7,3} tiling...",
+    12, 100, 2
+  );
+
+  // Reduced tile count to avoid memory exhaustion
+  generate73Tiling(250, 6);
+
+  // ============================================
+  // 7. REPORT GENERATED LEVELS
+  // ============================================
+
+  uint8_t highestLevel = 0;
+
+  uint16_t levelCounts[8] = {0};
+
+  for (const Tile &tile : tiles) {
+
+    if (tile.level > highestLevel) {
+      highestLevel = tile.level;
+    }
+
+    if (tile.level < 8) {
+      levelCounts[tile.level]++;
+    }
+  }
+
+  Serial.printf(
+    "Tiles: %u, highest level: %u\n",
+    (unsigned)tiles.size(),
+    (unsigned)highestLevel
+  );
+
+  for (int i = 0; i <= 6; i++) {
+
+    Serial.printf(
+      "Level %d: %u tiles\n",
+      i,
+      levelCounts[i]
+    );
+  }
+
+  Serial.printf(
+    "After tiling: free=%u largest=%u\n",
+    ESP.getFreeHeap(),
+    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)
+  );
+
+  // ============================================
+  // 8. CONNECT WIFI AND SYNCHRONISE TIME
+  // ============================================
+
+  Serial.println("Connecting WiFi...");
+
+  connectWiFiAndSyncTime();
+
+  Serial.printf(
+    "After WiFi: free=%u largest=%u\n",
+    ESP.getFreeHeap(),
+    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)
+  );
+
+  // ============================================
+  // 9. CREATE FLIGHT MUTEX
+  // ============================================
+
+  flightMutex = xSemaphoreCreateMutex();
+
+  if (!flightMutex) {
+
+    Serial.println("ERROR: Flight mutex creation failed");
+
+  } else {
+
+    // ============================================
+    // 10. START OPENSKY RADAR TASK
+    // ============================================
+
+    BaseType_t ok = xTaskCreatePinnedToCore(
+      radarFetchTask,
+      "OpenSky",
+      10240,
+      nullptr,
+      1,
+      nullptr,
+      0
+    );
+
+    if (ok != pdPASS) {
+
+      Serial.println("ERROR: OpenSky task creation failed");
+
+    } else {
+
+      Serial.println("OpenSky radar task started");
+    }
+  }
+
+  // ============================================
+  // 11. INITIALISATION COMPLETE
+  // ============================================
+
+  Serial.printf(
+    "Setup complete: free=%u largest=%u\n",
+    ESP.getFreeHeap(),
+    heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)
+  );
+
+  Serial.println("Clock ready");
 }
+
+
 void loop(){
   static uint32_t lastFrame=0,lastWiFiAttempt=0;
   handleTouch();
