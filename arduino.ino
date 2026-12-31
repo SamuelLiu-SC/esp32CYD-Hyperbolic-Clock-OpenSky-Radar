@@ -31,6 +31,9 @@ XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
 TFT_eSPI tft;
 TFT_eSprite spr(&tft);
 
+
+
+
 // Palette indices, NOT RGB565 values. Palette changes when mode changes.
 enum : uint8_t {
   P_BG=0, P_TILE_A=1, P_TILE_B=2, P_EDGE=3,
@@ -101,6 +104,11 @@ struct Tile {
   uint8_t level;
 };
 std::vector<Tile> tiles;
+
+void free73Tiling() {
+    std::vector<Tile>().swap(tiles); // Forces immediate heap deallocation
+}
+
 void generate73Tiling(int maxTiles=1000, int maxLevel=6){
     const int p=7,q=3;
   float cd=(1.0f/tanf(PI/p))*(1.0f/tanf(PI/q));
@@ -110,6 +118,12 @@ struct Node {
   uint8_t parity;
   uint8_t level;
 };
+
+
+
+
+
+
 
 Node root;
 root.parity = 0;
@@ -190,11 +204,32 @@ const Landmark landmarks[]={
   {"HUY",53.5744f,-0.3508f,true},{"WADDINGTON",53.1662f,-0.5238f,true}
 };
 const int MAX_FLIGHTS=90;
+const uint32_t POLL_INTERVAL_MS=300000;
+
 Flight sharedFlights[MAX_FLIGHTS];
-int sharedCount=0;
+Flight previousFlights[MAX_FLIGHTS];
+
+int sharedCount = 0;
+int previousCount = 0;
+
+uint32_t interpolationStartMs = 0;
+uint32_t interpolationDurationMs = POLL_INTERVAL_MS;
+
+bool interpolationReady = false;
 char sharedStatus[48]="Waiting for OpenSky...";
 SemaphoreHandle_t flightMutex=nullptr;
-const uint32_t POLL_INTERVAL_MS=300000;
+
+
+
+Flight renderPrevious[MAX_FLIGHTS];
+int renderPreviousCount = 0;
+
+uint32_t renderStartMs = 0;
+uint32_t renderDurationMs = POLL_INTERVAL_MS;
+
+bool renderInterpolationReady = false;
+
+
 const uint32_t STALE_MS=420000;
 const uint32_t RATE_LIMIT_BACKOFF_MS=1800000;
 volatile bool radarMode=false;
@@ -205,13 +240,50 @@ void latlonToScreen(float lat,float lon,int &x,int &y){
   x=(int)((lon-LON_MIN)/(LON_MAX-LON_MIN)*SCREEN_W);
   y=(int)((LAT_MAX-lat)/(LAT_MAX-LAT_MIN)*(SCREEN_H-20))+20;
 }
-void interpolatedPosition(const Flight &f,float &lat,float &lon){
-  float dt=fminf((uint32_t)(millis()-f.updatedMs)/1000.0f,90.0f);
-  float hd=f.heading*PI/180.0f;
-  lat=f.lat+f.velocity*cosf(hd)*dt/111320.0f;
-  float cosLat=cosf(f.lat*PI/180.0f);
-  lon=f.lon+f.velocity*sinf(hd)*dt/(111320.0f*fmaxf(cosLat,0.1f));
+
+
+void interpolatedPosition(
+    const Flight &f,
+    float &lat,
+    float &lon
+) {
+    lat = f.lat;
+    lon = f.lon;
+
+    if (!renderInterpolationReady ||
+        renderDurationMs == 0)
+        return;
+
+    const Flight *old = nullptr;
+
+    for (int i = 0; i < renderPreviousCount; i++) {
+
+        if (strcmp(
+                renderPrevious[i].icao,
+                f.icao
+            ) == 0) {
+
+            old = &renderPrevious[i];
+            break;
+        }
+    }
+
+    if (!old)
+        return;
+
+    uint32_t elapsed = millis() - renderStartMs;
+
+    float t = constrain(
+        (float)elapsed / (float)renderDurationMs,
+        0.0f,
+        1.0f
+    );
+
+    lat = old->lat + (f.lat - old->lat) * t;
+    lon = old->lon + (f.lon - old->lon) * t;
 }
+
+
 void setRadarStatus(const char *msg){
   if(flightMutex && xSemaphoreTake(flightMutex,pdMS_TO_TICKS(100))==pdTRUE){
     snprintf(sharedStatus,sizeof(sharedStatus),"%s",msg);xSemaphoreGive(flightMutex);
@@ -264,13 +336,13 @@ void radarFetchTask(void *unused) {
     // RADAR ACTIVATED
     // --------------------------------------------
     if (!wasRadarMode) {
-
-      wasRadarMode = true;
-
-      // Immediate request when entering radar
-      nextAllowedPoll = millis();
-
-      Serial.println("Radar activated");
+        wasRadarMode = true;
+        // Wait briefly for Core 1 to call free73Tiling()
+        while (radarMode && !tiles.empty()) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        nextAllowedPoll = millis();
+        Serial.println("Radar activated");
     }
 
     // --------------------------------------------
@@ -548,14 +620,62 @@ if (!radarMode) {
                     pdMS_TO_TICKS(200)
                   ) == pdTRUE) {
 
-                memcpy(
-                  sharedFlights,
-                  incoming,
-                  count * sizeof(Flight)
-                );
+uint32_t updateTime = millis();
 
-                sharedCount = count;
-                radarLastUpdateMs = millis();
+// Save previous reading
+bool validPrevious =
+    sharedCount > 0 &&
+    radarLastUpdateMs != 0 &&
+    (uint32_t)(updateTime - radarLastUpdateMs)
+        <= 2 * POLL_INTERVAL_MS;
+
+if (validPrevious) {
+
+    memcpy(
+        previousFlights,
+        sharedFlights,
+        sharedCount * sizeof(Flight)
+    );
+
+    previousCount = sharedCount;
+
+    interpolationReady = true;
+
+} else {
+
+    previousCount = 0;
+    interpolationReady = false;
+}
+
+// Publish latest reading
+memcpy(
+    sharedFlights,
+    incoming,
+    count * sizeof(Flight)
+);
+
+sharedCount = count;
+
+// Start animation
+// Determine animation duration from the preceding
+// successful OpenSky polling interval.
+uint32_t actualInterval =
+    updateTime - radarLastUpdateMs;
+
+interpolationDurationMs =
+    (radarLastUpdateMs != 0)
+    ? constrain(
+        actualInterval,
+        (uint32_t)60000,
+        (uint32_t)600000
+      )
+    : POLL_INTERVAL_MS;
+
+// Begin interpolation from previous to current reading.
+interpolationStartMs = updateTime;
+
+// Record successful update time.
+radarLastUpdateMs = updateTime;
 
                 snprintf(
                   sharedStatus,
@@ -654,7 +774,41 @@ void drawRadar(const Flight *flights,int count,const char* status,bool stale){
     if(x<2||x>=SCREEN_W-2||y<22||y>=SCREEN_H-2)continue;
     bool selected=strcmp(f.icao,selectedIcao)==0;
     uint8_t col=selected?P_SEL:P_PLANE;
-    float a=(f.heading-90)*PI/180.0f;
+
+float heading = f.heading;
+
+if (renderInterpolationReady) {
+
+    for (int j = 0; j < renderPreviousCount; j++) {
+
+        const Flight &old = renderPrevious[j];
+
+        if (strcmp(old.icao, f.icao) != 0)
+            continue;
+
+        float elapsed =
+            millis() - renderStartMs;
+
+        float t = constrain(
+            (float)elapsed /
+            (float)renderDurationMs,
+            0.0f,
+            1.0f
+        );
+
+        // Shortest angular rotation
+        float difference = fmodf(
+            f.heading - old.heading + 540.0f,
+            360.0f
+        ) - 180.0f;
+
+        heading = old.heading + difference * t;
+
+        break;
+    }
+}
+
+float a = (heading - 90.0f) * PI / 180.0f;
     int nx=x+(int)(7*cosf(a)),ny=y+(int)(7*sinf(a));
     int lx=x+(int)(5*cosf(a+2.5f)),ly=y+(int)(5*sinf(a+2.5f));
     int rx=x+(int)(5*cosf(a-2.5f)),ry=y+(int)(5*sinf(a-2.5f));
@@ -909,7 +1063,9 @@ void shortTap(int x,int y){
   if(radarMode){
     static Flight snapshot[MAX_FLIGHTS];int count=0;
     if(flightMutex && xSemaphoreTake(flightMutex,pdMS_TO_TICKS(10))==pdTRUE){
-      count=sharedCount;memcpy(snapshot,sharedFlights,count*sizeof(Flight));xSemaphoreGive(flightMutex);
+      count=sharedCount;memcpy(snapshot,sharedFlights,count*sizeof(Flight));
+   
+      xSemaphoreGive(flightMutex);
     }
     float best=17.0f;selectedIcao[0]=0;
     for(int i=0;i<count;i++){
@@ -1245,15 +1401,80 @@ void loop(){
   }
   if(millis()-lastFrame<33)return;
   lastFrame=millis();
-  if(radarMode){
-    static Flight snapshot[MAX_FLIGHTS];static char status[48];
-    int count=0;uint32_t lastUpdate=0;
-    if(flightMutex && xSemaphoreTake(flightMutex,pdMS_TO_TICKS(5))==pdTRUE){
-      count=sharedCount;memcpy(snapshot,sharedFlights,count*sizeof(Flight));
-      snprintf(status,sizeof(status),"%s",sharedStatus);
-      lastUpdate=radarLastUpdateMs;xSemaphoreGive(flightMutex);
+
+    static bool lastRadarMode = false;
+
+    if (radarMode != lastRadarMode) {
+        if (radarMode) {
+            // Entering Radar Mode: free ~42 KB of tiling memory immediately
+            free73Tiling();
+            Serial.printf("Entered Radar | free=%u largest=%u\n",
+                ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        } else {
+            // Returning to Clock Mode: rebuild tiling
+            generate73Tiling(250, 6);
+            Serial.printf("Entered Clock | free=%u largest=%u\n",
+                ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        }
+        lastRadarMode = radarMode;
     }
-    bool stale=lastUpdate!=0 && (uint32_t)(millis()-lastUpdate)>STALE_MS;
-    drawRadar(snapshot,count,status,stale);
-  }else drawClock();
+
+
+    if (radarMode) {
+
+    static Flight snapshot[MAX_FLIGHTS];
+    static char status[48] = "Waiting for OpenSky...";
+
+static int count = 0;
+static uint32_t lastUpdate = 0;
+
+    if (flightMutex &&
+        xSemaphoreTake(
+            flightMutex,
+            pdMS_TO_TICKS(5)
+        ) == pdTRUE) {
+
+        count = sharedCount;
+
+        memcpy(
+            snapshot,
+            sharedFlights,
+            count * sizeof(Flight)
+        );
+
+        renderPreviousCount = previousCount;
+
+        memcpy(
+            renderPrevious,
+            previousFlights,
+            renderPreviousCount * sizeof(Flight)
+        );
+
+        renderStartMs = interpolationStartMs;
+        renderDurationMs = interpolationDurationMs;
+        renderInterpolationReady = interpolationReady;
+
+        snprintf(
+            status,
+            sizeof(status),
+            "%s",
+            sharedStatus
+        );
+
+        lastUpdate = radarLastUpdateMs;
+
+        xSemaphoreGive(flightMutex);
+    }
+
+    bool stale =
+        lastUpdate != 0 &&
+        (uint32_t)(millis() - lastUpdate) > STALE_MS;
+
+    drawRadar(snapshot, count, status, stale);
+
+} else {
+
+    drawClock();
+}
+
 }
